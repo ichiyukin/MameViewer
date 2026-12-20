@@ -1304,6 +1304,238 @@ fn list_drive_roots() -> Vec<(String, u32)> {
     vec![("/".to_string(), 3)]
 }
 
+// ---- ツリーからのファイル操作（複製・削除） ----
+// Windows のエクスプローラーと同じ機能（SHFileOperationW）に任せる。ごみ箱への移動、
+// 「○○ - コピー」の名前付け、時間がかかる時の進み具合の窓と中止が、そのまま得られる。
+
+/// 操作してよいパスか確かめる。
+/// 末尾が空白やピリオドの名前は、Windows がその文字を落として解釈するため、
+/// 隣にある別のファイル（「本.」に対する「本」）を消してしまう。該当すれば断る。
+fn check_operable_path(path: &str) -> Result<(), String> {
+    let p = Path::new(path);
+    if !p.is_absolute() || p.parent().is_none() || p.file_name().is_none() {
+        return Err("この場所は操作できません".into());
+    }
+    if path
+        .split(['\\', '/'])
+        .any(|c| c.ends_with(' ') || c.ends_with('.'))
+    {
+        return Err(
+            "名前の最後が空白かピリオドの項目は、別のファイルと取り違えるおそれがあるため操作できません"
+                .into(),
+        );
+    }
+    // SHFileOperationW は 260 文字までのパスしか扱えない。
+    if path.encode_utf16().count() >= 260 {
+        return Err("ファイルの場所を表す文字が長すぎるため操作できません（259文字まで）".into());
+    }
+    if std::fs::symlink_metadata(p).is_err() {
+        return Err("見つかりません。既に移動または削除されたようです".into());
+    }
+    Ok(())
+}
+
+/// そのドライブの種別（GetDriveTypeW の値。UNC パスはネットワーク扱い）。
+fn drive_type_of(path: &str) -> u32 {
+    const REMOTE: u32 = 4;
+    if path.starts_with(r"\\") {
+        return REMOTE;
+    }
+    let head = path.get(..3).unwrap_or("").to_ascii_uppercase();
+    list_drive_roots()
+        .into_iter()
+        .find(|(root, _)| *root == head)
+        .map(|(_, kind)| kind)
+        .unwrap_or(0)
+}
+
+/// 削除するとごみ箱に入らず完全に消える場所か。
+/// ごみ箱があるのは内蔵・外付けのハードディスク（種別3）だけで、ネットワークや
+/// USBメモリには無い。確認の文面を変えるため、消す前に画面側から尋ねる。
+#[tauri::command]
+fn delete_is_permanent(path: String) -> bool {
+    drive_type_of(&path) != 3
+}
+
+#[cfg(windows)]
+mod shell_op {
+    use std::ffi::c_void;
+
+    pub const FO_COPY: u32 = 2;
+    pub const FO_DELETE: u32 = 3;
+    pub const FOF_RENAMEONCOLLISION: u16 = 0x0008;
+    pub const FOF_NOCONFIRMATION: u16 = 0x0010;
+    pub const FOF_ALLOWUNDO: u16 = 0x0040;
+    pub const FOF_NOERRORUI: u16 = 0x0400;
+    pub const FOF_WANTNUKEWARNING: u16 = 0x4000;
+
+    // 64bit 版の並び（32bit 版では詰めた並びになるが、本アプリは 64bit のみ）。
+    #[repr(C)]
+    struct ShFileOpStructW {
+        hwnd: *mut c_void,
+        func: u32,
+        from: *const u16,
+        to: *const u16,
+        flags: u16,
+        any_aborted: i32,
+        name_mappings: *mut c_void,
+        progress_title: *const u16,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHFileOperationW(op: *mut ShFileOpStructW) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *const c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+    }
+
+    /// 結果。中止は失敗と区別する（利用者が選んだことなのでエラー表示をしない）。
+    pub enum Outcome {
+        Done,
+        Aborted,
+        Failed(i32),
+    }
+
+    /// ファイル操作を1件行う。終わるまで戻らない。
+    pub fn run(func: u32, from: &str, to: Option<&str>, flags: u16) -> Outcome {
+        // 複数件を渡せる関数なので、末尾は二重の 0 で閉じる決まり。
+        let list = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0, 0]).collect() };
+        let from = list(from);
+        let to = to.map(list);
+        // 進み具合や確認の窓が本体の後ろに隠れないよう、本体の窓を親にする。
+        let hwnd = unsafe {
+            let w = GetForegroundWindow();
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(w, &mut pid);
+            if pid == std::process::id() { w } else { std::ptr::null_mut() }
+        };
+        let mut op = ShFileOpStructW {
+            hwnd,
+            func,
+            from: from.as_ptr(),
+            to: to.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()),
+            flags,
+            any_aborted: 0,
+            name_mappings: std::ptr::null_mut(),
+            progress_title: std::ptr::null(),
+        };
+        const COINIT_APARTMENTTHREADED: u32 = 2;
+        const ERROR_CANCELLED: i32 = 1223;
+        let code = unsafe {
+            let com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
+            let code = SHFileOperationW(&mut op);
+            if com >= 0 {
+                CoUninitialize();
+            }
+            code
+        };
+        if op.any_aborted != 0 || code == ERROR_CANCELLED {
+            Outcome::Aborted
+        } else if code == 0 {
+            Outcome::Done
+        } else {
+            Outcome::Failed(code)
+        }
+    }
+}
+
+/// 失敗の番号を、利用者が次に何をすればよいか分かる文にする。
+#[cfg(windows)]
+fn shell_error_text(code: i32) -> String {
+    match code {
+        32 | 33 => "ほかのアプリか、別の MameViewer の窓で使用中です。閉じてからお試しください".into(),
+        5 | 0x78 => "この場所を変更する権限がありません".into(),
+        39 | 112 => "空き容量が足りません".into(),
+        _ => format!("Windows がエラーを返しました（番号 {code}）"),
+    }
+}
+
+/// 戻り値は「実際に消したか」。Windows 側の確認で取りやめた場合は false。
+#[cfg(windows)]
+fn delete_path_sync(path: &str, permanent: bool) -> Result<bool, String> {
+    use shell_op::*;
+    check_operable_path(path)?;
+    // 画面側が「ごみ箱に移す」と案内したまま完全に消すことが無いよう、ここでも確かめる。
+    if !permanent && drive_type_of(path) != 3 {
+        return Err("この場所にはごみ箱がありません".into());
+    }
+    // ごみ箱へ入る時は画面側で確認済みなので黙って移す。ただし大きすぎる・ごみ箱が
+    // 無効などで入らない時だけは、Windows が「完全に削除しますか」と尋ねる（WANTNUKEWARNING）。
+    let flags = if permanent {
+        FOF_NOCONFIRMATION | FOF_NOERRORUI
+    } else {
+        FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match run(FO_DELETE, path, None, flags) {
+            Outcome::Aborted => return Ok(false),
+            Outcome::Done => break,
+            // 読んでいた本を閉じた直後は、裏のサムネイル作りがまだファイルを掴んでいる。
+            // Windows 自身も1回ごとに2秒ほど待つので、長引かないよう全体の時間で打ち切る。
+            Outcome::Failed(32 | 33) if started.elapsed().as_secs() < 3 => {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            Outcome::Failed(code) => return Err(shell_error_text(code)),
+        }
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err("削除できませんでした".into());
+    }
+    Ok(true)
+}
+
+/// 同じフォルダに「○○ - コピー」を作る。戻り値は「実際に作ったか」（中止なら false）。
+#[cfg(windows)]
+fn duplicate_path_sync(path: &str) -> Result<bool, String> {
+    use shell_op::*;
+    check_operable_path(path)?;
+    let parent = Path::new(path)
+        .parent()
+        .ok_or("この場所は操作できません")?
+        .to_string_lossy()
+        .into_owned();
+    match run(FO_COPY, path, Some(&parent), FOF_RENAMEONCOLLISION | FOF_NOERRORUI) {
+        Outcome::Aborted => Ok(false),
+        Outcome::Done => Ok(true),
+        Outcome::Failed(code) => Err(shell_error_text(code)),
+    }
+}
+
+#[cfg(not(windows))]
+fn delete_path_sync(_path: &str, _permanent: bool) -> Result<bool, String> {
+    Err("この環境ではまだ対応していません".into())
+}
+
+#[cfg(not(windows))]
+fn duplicate_path_sync(_path: &str) -> Result<bool, String> {
+    Err("この環境ではまだ対応していません".into())
+}
+
+/// ツリーの「削除」。ごみ箱のある場所ではごみ箱へ移し、無い場所では完全に消す。
+#[tauri::command]
+async fn delete_path(path: String, permanent: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || delete_path_sync(&path, permanent))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// ツリーの「複製」。
+#[tauri::command]
+async fn duplicate_path(path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || duplicate_path_sync(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// ツリー最上位の「場所」一覧（ドライブ＋よく使うフォルダ）を返す。
 #[tauri::command]
 async fn list_places() -> Result<Vec<PlaceEntry>, String> {
@@ -2928,6 +3160,9 @@ pub fn run() {
             list_places,
             dir_exists,
             path_exists,
+            delete_is_permanent,
+            delete_path,
+            duplicate_path,
             set_single_window,
             folder_shape,
             get_file_size,
@@ -3090,6 +3325,56 @@ mod tests {
         // 一覧などで読み直した時も、別の窓の分が見えること。
         refresh_store(&HISTORY, &HISTORY_WRITE, &history_path());
         assert_eq!(HISTORY.lock().unwrap().positions.get("B"), Some(&2));
+    }
+
+    /// 複製：「○○ - コピー」が同じフォルダにでき、元も残ること。既にあれば別の名前になること。
+    /// 削除：指定したものだけが消えること（利用者のごみ箱を汚さないよう、完全削除で確かめる）。
+    #[cfg(windows)]
+    #[test]
+    fn duplicate_then_delete_in_tree() {
+        let base = std::env::temp_dir().join("mviewer_fileop_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("本").join("下層")).unwrap();
+        std::fs::write(base.join("本").join("下層").join("1.txt"), b"x").unwrap();
+        let file = base.join("作品 第1巻.zip");
+        std::fs::write(&file, b"data").unwrap();
+        let f = file.to_string_lossy().to_string();
+        let dir = base.join("本").to_string_lossy().to_string();
+        let count = || std::fs::read_dir(&base).unwrap().count();
+
+        assert!(duplicate_path_sync(&f).unwrap());
+        assert_eq!(count(), 3);
+        assert!(duplicate_path_sync(&f).unwrap(), "2回目も上書きせず別の名前で作る");
+        assert_eq!(count(), 4);
+        assert!(duplicate_path_sync(&dir).unwrap());
+        assert_eq!(count(), 5);
+        for e in std::fs::read_dir(&base).unwrap().flatten() {
+            println!("{}", e.file_name().to_string_lossy());
+            if e.path().is_file() {
+                assert_eq!(std::fs::read(e.path()).unwrap(), b"data");
+            } else {
+                assert!(e.path().join("下層").join("1.txt").exists(), "中身ごと複製される");
+            }
+        }
+
+        assert!(delete_path_sync(&f, true).unwrap());
+        assert!(!file.exists());
+        assert_eq!(count(), 4, "複製した方は残る");
+        assert!(delete_path_sync(&dir, true).unwrap());
+        assert_eq!(count(), 3);
+        assert!(delete_path_sync(&f, true).is_err(), "無いものはエラーになる");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 削除：取り違えや想定外の場所を、実際に操作する前に断ること。
+    #[test]
+    fn refuses_ambiguous_delete_targets() {
+        assert!(check_operable_path(r"C:\").is_err(), "ドライブそのもの");
+        assert!(check_operable_path("relative.zip").is_err());
+        assert!(check_operable_path(r"C:\Windows.").is_err(), "Windows フォルダと取り違える名前");
+        assert!(check_operable_path(r"C:\Windows ").is_err());
+        assert!(check_operable_path(r"C:\Windows").is_ok());
+        assert!(delete_is_permanent(r"\\nas\share\a.zip".into()), "ネットワークにごみ箱は無い");
     }
 
     /// 保存：一時ファイル経由で置き換え、途中のファイルを残さないこと。

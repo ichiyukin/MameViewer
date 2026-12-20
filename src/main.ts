@@ -2411,6 +2411,8 @@ async function goTreeUp() {
 interface TreeMenuItem {
   label: (entry: TreeEntry) => string;
   enabled?: (entry: TreeEntry) => boolean;
+  /// 直前に区切り線を入れる（押し間違えると困る項目を他から離すため）。
+  separated?: boolean;
   run: (entry: TreeEntry) => void | Promise<void>;
 }
 
@@ -2454,7 +2456,161 @@ const TREE_MENU_ITEMS: TreeMenuItem[] = [
       }
     },
   },
+  {
+    label: () => "複製",
+    separated: true,
+    run: duplicateTreeEntry,
+  },
+  {
+    label: () => "削除",
+    separated: true,
+    run: deleteTreeEntry,
+  },
 ];
+
+// ---- ツリーからの複製・削除 ----
+// 実行中の項目。終わる前に同じ項目をもう一度操作させない。
+const treeBusyPaths = new Set<string>();
+
+/// path 自身か、その中にあるものか（Windows のパスは大文字小文字を区別しない）。
+function isSameOrInside(target: string, path: string): boolean {
+  const t = target.toLowerCase();
+  const p = path.toLowerCase().replace(/\\+$/, "");
+  return t === p || t.startsWith(p + "\\");
+}
+
+/// 項目の入っているフォルダの一覧を取り直して描く。
+async function refreshTreeAround(path: string) {
+  const parent = await invoke<string | null>("get_parent_dir", { path }).catch(() => null);
+  if (!parent) return;
+  await fetchTreeDir(parent, true);
+  renderTree();
+}
+
+/// 同じフォルダに「○○ - コピー」を作る（名前の付け方はエクスプローラーと同じ）。
+async function duplicateTreeEntry(entry: TreeEntry) {
+  if (treeBusyPaths.has(entry.path)) return;
+  treeBusyPaths.add(entry.path);
+  try {
+    await invoke<boolean>("duplicate_path", { path: entry.path });
+  } catch (e) {
+    alert(`「${entry.name}」を複製できませんでした: ${e}`);
+  } finally {
+    treeBusyPaths.delete(entry.path);
+    await refreshTreeAround(entry.path); // 途中で中止・失敗しても、実際の状態を見せる
+  }
+}
+
+/// ごみ箱へ移す。ごみ箱の無い場所では、元に戻せないことを伝えて完全に消す。
+async function deleteTreeEntry(entry: TreeEntry) {
+  if (treeBusyPaths.has(entry.path)) return;
+  treeBusyPaths.add(entry.path);
+  try {
+    const permanent = await invoke<boolean>("delete_is_permanent", { path: entry.path });
+    const what = entry.isDir ? `フォルダ「${entry.name}」と、その中身すべて` : `「${entry.name}」`;
+    const reading = currentAnchor !== null && isSameOrInside(anchorPath(currentAnchor), entry.path);
+    const ok = await ask(
+      (permanent
+        ? `${what}を完全に削除します。\nこの場所（ネットワークやUSBメモリなど）にはごみ箱が無いため、元に戻せません。`
+        : `${what}をごみ箱に移します。`) +
+        (reading ? "\nいま開いている本なので、表示も閉じます。" : "") +
+        "\n\nよろしいですか？",
+      { title: "MameViewer", kind: "warning" }
+    );
+    if (!ok) return;
+
+    // 開いたままだと、自分自身がファイルを使用中で消せない。確認を待つ間に
+    // 別の本へ移っていることもあるので、ここで判定し直す。
+    const anchor = currentAnchor;
+    const closing = anchor !== null && isSameOrInside(anchorPath(anchor), entry.path);
+    if (closing) {
+      await saveCurrentPositionNow();
+      await closeBook();
+    }
+    let deleted = false;
+    try {
+      deleted = await invoke<boolean>("delete_path", { path: entry.path, permanent });
+    } catch (e) {
+      alert(`「${entry.name}」を削除できませんでした: ${e}`);
+    }
+    if (!deleted) {
+      // 消えていないので、閉じた本を元の位置で開き直す（その間に別の本を開いていなければ）。
+      if (closing && currentAnchor === null) await openPath(anchor, false, true);
+      return;
+    }
+    for (const p of [...treeExpanded]) if (isSameOrInside(p, entry.path)) treeExpanded.delete(p);
+    for (const p of [...treeChildrenCache.keys()]) {
+      if (isSameOrInside(p, entry.path)) treeChildrenCache.delete(p);
+    }
+    // フォルダを本として読んでいて、その中の画像（や下層フォルダ）を消した場合は
+    // 開き直す。ページの並びが古いままだと、消したページだけ表示できない。
+    const now = currentAnchor;
+    const affectsOpenFolder =
+      now !== null &&
+      pageSource === "archive" &&
+      isSameOrInside(entry.path, anchorPath(now)) &&
+      (entry.kind === "image" || (entry.isDir && isRecursiveAnchor(now)));
+    if (affectsOpenFolder) {
+      const wasLast = pageCount <= 1; // 最後の1枚を消した時は、開く物がもう無い
+      await saveCurrentPositionNow();
+      await closeBook();
+      if (!wasLast) await openPath(now, false, true);
+    }
+    if (shelfOpen) await buildShelfList(); // 本棚にあれば「見つからない本」の表示に変わる
+  } finally {
+    treeBusyPaths.delete(entry.path);
+    await refreshTreeAround(entry.path);
+  }
+}
+
+/// 予約中の位置保存を待たずに、今すぐ書いて終わるまで待つ。
+async function saveCurrentPositionNow() {
+  window.clearTimeout(saveTimer);
+  saveTimer = undefined;
+  if (!currentAnchor) return;
+  await invoke("save_position", { anchor: currentAnchor, page: positionKeyOf(current) }).catch(
+    () => {}
+  );
+}
+
+/// 開いている本を閉じ、何も開いていない起動直後の画面へ戻す。
+async function closeBook() {
+  const seq = beginOpenRequest(); // 読み込み途中の本があれば、その結果も捨てさせる
+  archiveGen++;
+  stopProgressPolling();
+  closeStalePanels();
+  const pdf = releasePdf();
+  hideTextView();
+  resetPageCache();
+  pageSource = "archive";
+  pageCount = 0;
+  current = 0;
+  currentAnchor = null;
+  natW = 0;
+  natH = 0;
+  dispW = 0;
+  dispH = 0;
+  spreadDims = null;
+  resetZoom();
+  img.classList.remove("loaded");
+  img.removeAttribute("src");
+  spread.classList.add("hidden");
+  updateNavigatorVisibility();
+  hint.style.display = "";
+  seek.max = "0";
+  seek.value = "0";
+  seek.disabled = true;
+  counter.textContent = "";
+  treeHighlightPath = null;
+  updateWindowTitle();
+  updateCurrentFileName();
+  loadBookmarkedPages();
+  if (shelfOpen) updateShelfAddBtnUi();
+  await pdf;
+  // Rust 側の本も閉じる（裏のサムネイル作りが止まり、ファイルが手放される）。
+  await invoke("note_open_seq", { seq }).catch(() => {});
+  await invoke("close_archive", { seq }).catch(() => {});
+}
 
 const treeContextEl = document.querySelector<HTMLDivElement>("#tree-context")!;
 
@@ -2466,6 +2622,11 @@ function openTreeContext(entry: TreeEntry, clientX: number, clientY: number) {
   treeContextEl.innerHTML = "";
   for (const item of TREE_MENU_ITEMS) {
     if (item.enabled && !item.enabled(entry)) continue;
+    if (item.separated && treeContextEl.firstChild) {
+      const sep = document.createElement("div");
+      sep.className = "menu-sep";
+      treeContextEl.appendChild(sep);
+    }
     const btn = document.createElement("button");
     btn.textContent = item.label(entry);
     btn.addEventListener("click", async () => {
